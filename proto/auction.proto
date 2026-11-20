@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package auction;
+
+option go_package = "auction/proto";
+
+service Auction {
+  rpc Bid(BidRequest) returns (BidReply);
+  rpc Result(ResultRequest) returns (ResultReply);
+}
+
+enum Outcome {
+  SUCCESS = 0;
+  FAIL = 1;
+  EXCEPTION = 2;
+}
+
+message BidRequest {
+  string bidder = 1;
+  int64 amount = 2;
+}
+
+message BidReply {
+  Outcome outcome = 1;
+}
+
+message ResultRequest {}
+
+message ResultReply {
+  bool over = 1;
+  string bidder = 2;
+  int64 amount = 3;
+}
