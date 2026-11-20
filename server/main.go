@@ -5,16 +5,23 @@ import (
 	"flag"
 	"log"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
 	"auction/proto"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
+
+const nodeTimeout time.Duration = 1 * time.Second // how long to wait for a response from another node
+
+const forwardTimeout time.Duration = 5 * time.Second // how long to wait for a response from another node when forwarding a bid
 
 type AuctionServer struct {
 	proto.UnimplementedAuctionServer
+	proto.UnimplementedReplicaServer
 
 	lock sync.Mutex
 
@@ -24,6 +31,14 @@ type AuctionServer struct {
 	highestBidAmount  int64
 
 	auctionEndTime time.Time
+
+	viewedRequests map[string]proto.Outcome
+
+	myIndex        int
+	nodeAddresses  []string
+	auctionClients []proto.AuctionClient
+	replicaClients []proto.ReplicaClient
+	deadNodes      map[int]bool
 }
 
 func (auctionServer *AuctionServer) isAuctionOver() bool {
@@ -123,12 +138,40 @@ func (auctionServer *AuctionServer) Result(requestContext context.Context, reque
 }
 
 func main() {
-	var listenAddress string
+	var nodeIndex int
+	var nodeList string
 	var auctionDuration time.Duration
 
-	flag.StringVar(&listenAddress, "port", ":5000", "the address this node listens on")
+	flag.IntVar(&nodeIndex, "id", 0, "this node's position in the node list, starting at 0")
+	flag.StringVar(&nodeList, "nodes", "localhost:5001,localhost:5002,localhost:5003", "addresses of all auction nodes, in the same order on every node")
 	flag.DurationVar(&auctionDuration, "duration", 100*time.Second, "how long the auction lasts")
 	flag.Parse()
+
+	var auctionServer AuctionServer
+	auctionServer.highestBidPerBidder = make(map[string]int64)
+	auctionServer.highestBidderName = ""
+	auctionServer.highestBidAmount = 0
+	auctionServer.auctionEndTime = time.Now().Add(auctionDuration)
+	auctionServer.viewedRequests = make(map[string]proto.Outcome)
+	auctionServer.myIndex = nodeIndex
+	auctionServer.nodeAddresses = strings.Split(nodeList, ",")
+	auctionServer.deadNodes = make(map[int]bool)
+
+	// One connection to every node. The connection to this node itself is never used.
+	for otherIndex := 0; otherIndex < len(auctionServer.nodeAddresses); otherIndex++ {
+		var connection *grpc.ClientConn
+		var connectionError error
+		connection, connectionError = grpc.NewClient(auctionServer.nodeAddresses[otherIndex], grpc.WithTransportCredentials(insecure.NewCredentials()))
+
+		if connectionError != nil {
+			log.Fatal(connectionError)
+		}
+
+		auctionServer.auctionClients = append(auctionServer.auctionClients, proto.NewAuctionClient(connection))
+		auctionServer.replicaClients = append(auctionServer.replicaClients, proto.NewReplicaClient(connection))
+	}
+
+	var listenAddress string = auctionServer.nodeAddresses[nodeIndex]
 
 	var listener net.Listener
 	var listenError error
@@ -138,17 +181,12 @@ func main() {
 		log.Fatal(listenError)
 	}
 
-	var auctionServer AuctionServer
-	auctionServer.highestBidPerBidder = make(map[string]int64)
-	auctionServer.highestBidderName = ""
-	auctionServer.highestBidAmount = 0
-	auctionServer.auctionEndTime = time.Now().Add(auctionDuration)
-
 	var grpcServer *grpc.Server = grpc.NewServer()
 	proto.RegisterAuctionServer(grpcServer, &auctionServer)
+	proto.RegisterReplicaServer(grpcServer, &auctionServer)
 
 	var endTimeAsText string = auctionServer.auctionEndTime.Format(time.TimeOnly)
-	log.Printf("Auction node is listening on %s. The auction ends at %s.", listenAddress, endTimeAsText)
+	log.Printf("Auction node %d is listening on %s. The auction ends at %s.", nodeIndex, listenAddress, endTimeAsText)
 
 	var serveError error = grpcServer.Serve(listener)
 
