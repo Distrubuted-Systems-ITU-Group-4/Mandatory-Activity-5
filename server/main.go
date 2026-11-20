@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"strings"
@@ -62,33 +63,63 @@ func (auctionServer *AuctionServer) registerBidder(bidderName string) {
 }
 
 func (auctionServer *AuctionServer) Bid(requestContext context.Context, request *proto.BidRequest) (*proto.BidReply, error) {
-	auctionServer.lock.Lock()
+	for {
+		auctionServer.lock.Lock()
 
-	var bidderName string = request.Bidder
-	var bidAmount int64 = request.Amount
+		var leaderIndex int = auctionServer.currentLeader()
 
-	if bidderName == "" {
+		if leaderIndex == auctionServer.myIndex {
+			var requestKey string = fmt.Sprintf("%s:%d", request.Bidder, request.RequestId)
+
+			var outcome, alreadySeen = auctionServer.viewedRequests[requestKey]
+
+			if alreadySeen == false {
+				outcome = auctionServer.applyBid(request.Bidder, request.Amount)
+				auctionServer.viewedRequests[requestKey] = outcome
+
+				log.Printf("Bid of %d from %s: %s", request.Amount, request.Bidder, outcome)
+
+				auctionServer.replicateToBackups()
+			}
+
+			auctionServer.lock.Unlock()
+
+			var reply proto.BidReply
+			reply.Outcome = outcome
+			return &reply, nil
+		}
+
 		auctionServer.lock.Unlock()
 
-		var reply proto.BidReply
-		reply.Outcome = proto.Outcome_EXCEPTION
-		return &reply, nil
+		var forwardContext context.Context
+		var cancelForward context.CancelFunc
+		forwardContext, cancelForward = context.WithTimeout(context.Background(), forwardTimeout)
+
+		var reply, forwardError = auctionServer.auctionClients[leaderIndex].Bid(forwardContext, request)
+
+		cancelForward()
+
+		if forwardError == nil {
+			return reply, nil
+		}
+
+		// If the leader did not answer, it has probably crashed. Mark it as dead and try again.
+		auctionServer.markDeadIfCrashed(leaderIndex)
+	}
+}
+
+// The bidding rules. Only the leader calls this, and it must hold the lock.
+func (auctionServer *AuctionServer) applyBid(bidderName string, bidAmount int64) proto.Outcome {
+	if bidderName == "" {
+		return proto.Outcome_EXCEPTION
 	}
 
 	if bidAmount <= 0 {
-		auctionServer.lock.Unlock()
-
-		var reply proto.BidReply
-		reply.Outcome = proto.Outcome_EXCEPTION
-		return &reply, nil
+		return proto.Outcome_EXCEPTION
 	}
 
 	if auctionServer.isAuctionOver() {
-		auctionServer.lock.Unlock()
-
-		var reply proto.BidReply
-		reply.Outcome = proto.Outcome_FAIL
-		return &reply, nil
+		return proto.Outcome_FAIL
 	}
 
 	if auctionServer.isBidderRegistered(bidderName) == false {
@@ -96,44 +127,148 @@ func (auctionServer *AuctionServer) Bid(requestContext context.Context, request 
 	}
 
 	if bidAmount <= auctionServer.highestBidAmount {
-		auctionServer.lock.Unlock()
-
-		var reply proto.BidReply
-		reply.Outcome = proto.Outcome_FAIL
-		return &reply, nil
+		return proto.Outcome_FAIL
 	}
 
 	var previousBidFromThisBidder int64 = auctionServer.highestBidPerBidder[bidderName]
 
 	if bidAmount <= previousBidFromThisBidder {
-		auctionServer.lock.Unlock()
-
-		var reply proto.BidReply
-		reply.Outcome = proto.Outcome_FAIL
-		return &reply, nil
+		return proto.Outcome_FAIL
 	}
 
 	auctionServer.highestBidPerBidder[bidderName] = bidAmount
 	auctionServer.highestBidderName = bidderName
 	auctionServer.highestBidAmount = bidAmount
 
-	auctionServer.lock.Unlock()
-
-	var reply proto.BidReply
-	reply.Outcome = proto.Outcome_SUCCESS
-	return &reply, nil
+	return proto.Outcome_SUCCESS
 }
 
 func (auctionServer *AuctionServer) Result(requestContext context.Context, request *proto.ResultRequest) (*proto.ResultReply, error) {
+	for {
+		auctionServer.lock.Lock()
+
+		var leaderIndex int = auctionServer.currentLeader()
+
+		if leaderIndex == auctionServer.myIndex {
+			var reply proto.ResultReply
+			reply.Over = auctionServer.isAuctionOver()
+			reply.Bidder = auctionServer.highestBidderName
+			reply.Amount = auctionServer.highestBidAmount
+
+			auctionServer.lock.Unlock()
+
+			return &reply, nil
+		}
+
+		auctionServer.lock.Unlock()
+
+		var forwardContext context.Context
+		var cancelForward context.CancelFunc
+		forwardContext, cancelForward = context.WithTimeout(context.Background(), forwardTimeout)
+
+		var reply, forwardError = auctionServer.auctionClients[leaderIndex].Result(forwardContext, request)
+
+		cancelForward()
+
+		if forwardError == nil {
+			return reply, nil
+		}
+
+		auctionServer.markDeadIfCrashed(leaderIndex)
+	}
+}
+
+func (auctionServer *AuctionServer) replicateToBackups() {
+	var state proto.AuctionState
+	state.HighestPrBidder = auctionServer.highestBidPerBidder
+	state.HighestBidderName = auctionServer.highestBidderName
+	state.HighestBidAmount = auctionServer.highestBidAmount
+	state.AuctionEndTime = auctionServer.auctionEndTime.UnixNano()
+	state.ViewedRequests = auctionServer.viewedRequests
+
+	for nodeIndex := 0; nodeIndex < len(auctionServer.nodeAddresses); nodeIndex++ {
+		if nodeIndex == auctionServer.myIndex || auctionServer.deadNodes[nodeIndex] {
+			continue
+		}
+
+		var replicateContext context.Context
+		var cancelReplicate context.CancelFunc
+		replicateContext, cancelReplicate = context.WithTimeout(context.Background(), nodeTimeout)
+
+		var _, replicateError = auctionServer.replicaClients[nodeIndex].Replicate(replicateContext, &state)
+
+		cancelReplicate()
+
+		if replicateError != nil {
+			// if the backup no answer withing time limit, we consider it dead and continue without it
+			auctionServer.deadNodes[nodeIndex] = true
+			log.Printf("Backup node %d has crashed. Continuing without it.", nodeIndex)
+		}
+	}
+}
+
+func (auctionServer *AuctionServer) Replicate(requestContext context.Context, state *proto.AuctionState) (*proto.ReplicateReply, error) {
 	auctionServer.lock.Lock()
 
-	var reply proto.ResultReply
-	reply.Over = auctionServer.isAuctionOver()
-	reply.Bidder = auctionServer.highestBidderName
-	reply.Amount = auctionServer.highestBidAmount
+	// Copy into new maps, because gRPC gives a nil map when the leader's map is empty
+	auctionServer.highestBidPerBidder = make(map[string]int64)
+	for bidderName, bidAmount := range state.HighestPrBidder {
+		auctionServer.highestBidPerBidder[bidderName] = bidAmount
+	}
+
+	auctionServer.viewedRequests = make(map[string]proto.Outcome)
+	for requestKey, outcome := range state.ViewedRequests {
+		auctionServer.viewedRequests[requestKey] = outcome
+	}
+
+	auctionServer.highestBidderName = state.HighestBidderName
+	auctionServer.highestBidAmount = state.HighestBidAmount
+	auctionServer.auctionEndTime = time.Unix(0, state.AuctionEndTime)
 
 	auctionServer.lock.Unlock()
 
+	log.Printf("Got state from the leader: highest bid is %d by %s", state.HighestBidAmount, state.HighestBidderName)
+
+	var reply proto.ReplicateReply
+	return &reply, nil
+}
+
+// The leader is the live node with the lowest index.
+func (auctionServer *AuctionServer) currentLeader() int {
+	for nodeIndex := 0; nodeIndex < len(auctionServer.nodeAddresses); nodeIndex++ {
+		if auctionServer.deadNodes[nodeIndex] == false {
+			return nodeIndex
+		}
+	}
+
+	return auctionServer.myIndex
+}
+
+// Pings a node that did not answer. If the ping also fails, the node has crashed.
+func (auctionServer *AuctionServer) markDeadIfCrashed(nodeIndex int) {
+	var pingContext context.Context
+	var cancelPing context.CancelFunc
+	pingContext, cancelPing = context.WithTimeout(context.Background(), nodeTimeout)
+
+	var request proto.PingRequest
+	var _, pingError = auctionServer.replicaClients[nodeIndex].Ping(pingContext, &request)
+
+	cancelPing()
+
+	if pingError == nil {
+		return
+	}
+
+	auctionServer.lock.Lock()
+	auctionServer.deadNodes[nodeIndex] = true
+	var newLeader int = auctionServer.currentLeader()
+	auctionServer.lock.Unlock()
+
+	log.Printf("Node %d has crashed. Node %d is now the leader.", nodeIndex, newLeader)
+}
+
+func (auctionServer *AuctionServer) Ping(requestContext context.Context, request *proto.PingRequest) (*proto.PingReply, error) {
+	var reply proto.PingReply
 	return &reply, nil
 }
 
