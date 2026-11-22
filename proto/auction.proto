@@ -9,6 +9,12 @@ service Auction {
   rpc Result(ResultRequest) returns (ResultReply);
 }
 
+// Internal service used between nodes.
+service Replica {
+  rpc Replicate(AuctionState) returns (ReplicateReply);
+  rpc Ping(PingRequest) returns (PingReply);
+}
+
 enum Outcome {
   SUCCESS = 0;
   FAIL = 1;
@@ -18,6 +24,7 @@ enum Outcome {
 message BidRequest {
   string bidder = 1;
   int64 amount = 2;
+  int64 request_id = 3;
 }
 
 message BidReply {
@@ -31,3 +38,17 @@ message ResultReply {
   string bidder = 2;
   int64 amount = 3;
 }
+
+message AuctionState {
+  map<string, int64> highest_pr_bidder = 1;
+  string highest_bidder_name = 2;
+  int64 highest_bid_amount = 3;
+  int64 auction_end_time = 4;
+  map<string, Outcome> viewed_requests = 5;
+}
+
+message ReplicateReply {}
+
+message PingRequest {}
+
+message PingReply {}

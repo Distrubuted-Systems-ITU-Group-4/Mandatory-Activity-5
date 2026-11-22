@@ -18,7 +18,10 @@ import (
 
 const nodeTimeout time.Duration = 1 * time.Second // how long to wait for a response from another node
 
-const forwardTimeout time.Duration = 5 * time.Second // how long to wait for a response from another node when forwarding a bid
+// How long to wait for the leader when forwarding a request. The worst case for one request is
+// forwardTimeout (dead leader) + nodeTimeout (ping) + forwarding to the new leader. That must
+// stay below the client's requestTimeout in client/main.go.
+const forwardTimeout time.Duration = 2 * time.Second
 
 type AuctionServer struct {
 	proto.UnimplementedAuctionServer
@@ -91,9 +94,15 @@ func (auctionServer *AuctionServer) Bid(requestContext context.Context, request 
 
 		auctionServer.lock.Unlock()
 
+		// If the client has given up, stop. It will retry at another node.
+		if requestContext.Err() != nil {
+			return nil, requestContext.Err()
+		}
+
+		// Derived from the client's context, so forwarding stops when the client stops waiting.
 		var forwardContext context.Context
 		var cancelForward context.CancelFunc
-		forwardContext, cancelForward = context.WithTimeout(context.Background(), forwardTimeout)
+		forwardContext, cancelForward = context.WithTimeout(requestContext, forwardTimeout)
 
 		var reply, forwardError = auctionServer.auctionClients[leaderIndex].Bid(forwardContext, request)
 
@@ -101,6 +110,11 @@ func (auctionServer *AuctionServer) Bid(requestContext context.Context, request 
 
 		if forwardError == nil {
 			return reply, nil
+		}
+
+		// The client gave up, not the leader, so do not suspect the leader.
+		if requestContext.Err() != nil {
+			return nil, requestContext.Err()
 		}
 
 		// If the leader did not answer, it has probably crashed. Mark it as dead and try again.
@@ -162,9 +176,13 @@ func (auctionServer *AuctionServer) Result(requestContext context.Context, reque
 
 		auctionServer.lock.Unlock()
 
+		if requestContext.Err() != nil {
+			return nil, requestContext.Err()
+		}
+
 		var forwardContext context.Context
 		var cancelForward context.CancelFunc
-		forwardContext, cancelForward = context.WithTimeout(context.Background(), forwardTimeout)
+		forwardContext, cancelForward = context.WithTimeout(requestContext, forwardTimeout)
 
 		var reply, forwardError = auctionServer.auctionClients[leaderIndex].Result(forwardContext, request)
 
@@ -172,6 +190,10 @@ func (auctionServer *AuctionServer) Result(requestContext context.Context, reque
 
 		if forwardError == nil {
 			return reply, nil
+		}
+
+		if requestContext.Err() != nil {
+			return nil, requestContext.Err()
 		}
 
 		auctionServer.markDeadIfCrashed(leaderIndex)
@@ -276,17 +298,37 @@ func main() {
 	var nodeIndex int
 	var nodeList string
 	var auctionDuration time.Duration
+	var endTimeText string
 
 	flag.IntVar(&nodeIndex, "id", 0, "this node's position in the node list, starting at 0")
 	flag.StringVar(&nodeList, "nodes", "localhost:5001,localhost:5002,localhost:5003", "addresses of all auction nodes, in the same order on every node")
-	flag.DurationVar(&auctionDuration, "duration", 100*time.Second, "how long the auction lasts")
+	flag.StringVar(&endTimeText, "end", "", "when the auction ends, as a clock time today (HH:MM:SS). Give every node the same value")
+	flag.DurationVar(&auctionDuration, "duration", 100*time.Second, "how long the auction lasts, only used if -end is not given")
 	flag.Parse()
+
+	// All nodes must agree on when the auction ends. With -end every node gets the same absolute
+	// time. With -duration each node counts from its own start, so the nodes can disagree.
+	var auctionEndTime time.Time
+
+	if endTimeText != "" {
+		var clockTime, parseError = time.ParseInLocation(time.TimeOnly, endTimeText, time.Local)
+
+		if parseError != nil {
+			log.Fatalf("Could not read -end %q, expected HH:MM:SS: %v", endTimeText, parseError)
+		}
+
+		var now time.Time = time.Now()
+		auctionEndTime = time.Date(now.Year(), now.Month(), now.Day(), clockTime.Hour(), clockTime.Minute(), clockTime.Second(), 0, time.Local)
+	} else {
+		auctionEndTime = time.Now().Add(auctionDuration)
+		log.Printf("Warning: no -end given. The end time is counted from when this node started, so it may differ from the other nodes.")
+	}
 
 	var auctionServer AuctionServer
 	auctionServer.highestBidPerBidder = make(map[string]int64)
 	auctionServer.highestBidderName = ""
 	auctionServer.highestBidAmount = 0
-	auctionServer.auctionEndTime = time.Now().Add(auctionDuration)
+	auctionServer.auctionEndTime = auctionEndTime
 	auctionServer.viewedRequests = make(map[string]proto.Outcome)
 	auctionServer.myIndex = nodeIndex
 	auctionServer.nodeAddresses = strings.Split(nodeList, ",")

@@ -17,7 +17,29 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func sendBid(auctionClient proto.AuctionClient, bidderName string, words []string) {
+// How long to wait for a node. Must be longer than the server's worst case for one request:
+// forwardTimeout (2s, dead leader) + nodeTimeout (1s, ping) + forwarding to the new leader.
+const requestTimeout time.Duration = 6 * time.Second
+
+type Bidder struct {
+	name             string
+	connections      []*grpc.ClientConn
+	auctionClients   []proto.AuctionClient
+	currentNodeIndex int
+	nextRequestId    int64
+}
+
+func (bidder *Bidder) moveToNextNode() {
+	bidder.currentNodeIndex = bidder.currentNodeIndex + 1
+
+	if bidder.currentNodeIndex == len(bidder.auctionClients) {
+		bidder.currentNodeIndex = 0
+	}
+
+	fmt.Println("Switching to node", bidder.currentNodeIndex)
+}
+
+func (bidder *Bidder) sendBid(words []string) {
 	if len(words) < 2 {
 		fmt.Println("Usage: bid <amount>")
 		return
@@ -34,70 +56,104 @@ func sendBid(auctionClient proto.AuctionClient, bidderName string, words []strin
 		return
 	}
 
-	var requestContext context.Context
-	var cancelRequest context.CancelFunc
-	requestContext, cancelRequest = context.WithTimeout(context.Background(), 2*time.Second)
-
 	var request proto.BidRequest
-	request.Bidder = bidderName
+	request.Bidder = bidder.name
 	request.Amount = bidAmount
+	request.RequestId = bidder.nextRequestId
 
-	var reply *proto.BidReply
-	var bidError error
-	reply, bidError = auctionClient.Bid(requestContext, &request)
+	bidder.nextRequestId = bidder.nextRequestId + 1
 
-	cancelRequest()
+	var numberOfNodes int = len(bidder.auctionClients)
 
-	if bidError != nil {
-		fmt.Println("Error:", bidError)
-		return
+	for attempt := 0; attempt < numberOfNodes; attempt++ {
+		var auctionClient proto.AuctionClient = bidder.auctionClients[bidder.currentNodeIndex]
+
+		var requestContext context.Context
+		var cancelRequest context.CancelFunc
+		requestContext, cancelRequest = context.WithTimeout(context.Background(), requestTimeout)
+
+		var reply *proto.BidReply
+		var bidError error
+		reply, bidError = auctionClient.Bid(requestContext, &request)
+
+		cancelRequest()
+
+		if bidError == nil {
+			fmt.Println(reply.Outcome)
+			return
+		}
+
+		fmt.Println("Node", bidder.currentNodeIndex, "did not answer:", bidError)
+
+		bidder.moveToNextNode()
 	}
 
-	fmt.Println(reply.Outcome)
+	fmt.Println("No node answered, so we do not know if the bid went through.")
 }
 
-func askForResult(auctionClient proto.AuctionClient) {
-	var requestContext context.Context
-	var cancelRequest context.CancelFunc
-	requestContext, cancelRequest = context.WithTimeout(context.Background(), 2*time.Second)
-
+func (bidder *Bidder) askForResult() {
 	var request proto.ResultRequest
 
-	var reply *proto.ResultReply
-	var resultError error
-	reply, resultError = auctionClient.Result(requestContext, &request)
+	var numberOfNodes int = len(bidder.auctionClients)
 
-	cancelRequest()
+	for attempt := 0; attempt < numberOfNodes; attempt++ {
+		var auctionClient proto.AuctionClient = bidder.auctionClients[bidder.currentNodeIndex]
 
-	if resultError != nil {
-		fmt.Println("Error:", resultError)
-		return
+		var requestContext context.Context
+		var cancelRequest context.CancelFunc
+		requestContext, cancelRequest = context.WithTimeout(context.Background(), requestTimeout)
+
+		var reply *proto.ResultReply
+		var resultError error
+		reply, resultError = auctionClient.Result(requestContext, &request)
+
+		cancelRequest()
+
+		if resultError == nil {
+			if reply.Over {
+				fmt.Printf("The auction is over. The winner is %s with a bid of %d.\n", reply.Bidder, reply.Amount)
+			} else {
+				fmt.Printf("The highest bid is %d by %s.\n", reply.Amount, reply.Bidder)
+			}
+
+			return
+		}
+
+		fmt.Println("Node", bidder.currentNodeIndex, "did not answer:", resultError)
+
+		bidder.moveToNextNode()
 	}
 
-	if reply.Over {
-		fmt.Printf("The auction is over. The winner is %s with a bid of %d.\n", reply.Bidder, reply.Amount)
-	} else {
-		fmt.Printf("The highest bid is %d by %s.\n", reply.Amount, reply.Bidder)
-	}
+	fmt.Println("No node answered.")
 }
 
 func main() {
 	var bidderName string
-	var serverAddress string
+	var nodeList string
 
 	flag.StringVar(&bidderName, "name", "anon", "your name as a bidder")
-	flag.StringVar(&serverAddress, "addr", "localhost:5000", "the address of the auction node")
+	flag.StringVar(&nodeList, "nodes", "localhost:5001,localhost:5002,localhost:5003", "addresses of all auction nodes")
 	flag.Parse()
 
-	var connection *grpc.ClientConn
-	var connectionError error
-	connection, connectionError = grpc.NewClient(serverAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	var bidder Bidder
+	bidder.name = bidderName
+	bidder.currentNodeIndex = 0
+	bidder.nextRequestId = time.Now().UnixNano()
 
-	if connectionError != nil {
-		log.Fatal(connectionError)
+	var nodeAddresses []string = strings.Split(nodeList, ",")
+
+	for nodeIndex := 0; nodeIndex < len(nodeAddresses); nodeIndex++ {
+		var connection *grpc.ClientConn
+		var connectionError error
+		connection, connectionError = grpc.NewClient(nodeAddresses[nodeIndex], grpc.WithTransportCredentials(insecure.NewCredentials()))
+
+		if connectionError != nil {
+			log.Fatal(connectionError)
+		}
+
+		bidder.connections = append(bidder.connections, connection)
+		bidder.auctionClients = append(bidder.auctionClients, proto.NewAuctionClient(connection))
 	}
-
-	var auctionClient proto.AuctionClient = proto.NewAuctionClient(connection)
 
 	fmt.Println("Commands: bid <amount> | result | quit")
 
@@ -114,9 +170,9 @@ func main() {
 		var command string = words[0]
 
 		if command == "bid" {
-			sendBid(auctionClient, bidderName, words)
+			bidder.sendBid(words)
 		} else if command == "result" {
-			askForResult(auctionClient)
+			bidder.askForResult()
 		} else if command == "quit" {
 			break
 		} else {
@@ -124,5 +180,7 @@ func main() {
 		}
 	}
 
-	connection.Close()
+	for nodeIndex := 0; nodeIndex < len(bidder.connections); nodeIndex++ {
+		bidder.connections[nodeIndex].Close()
+	}
 }
